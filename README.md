@@ -9,8 +9,9 @@ A runnable FastAPI proof of concept covering heterogeneous feed ingestion, schem
 - Minor-unit amount normalization (for example cents to currency)
 - Bounded natural-language rules with guardrails
 - Match/Unmatch classification and named reasons
-- Clustered, evidence-grounded investigation with deterministic fallback and human-review flags
-- Model investigations compare measured variances with configured tolerances and separate evidence from hypotheses
+- Source-row evidence with observed/reference values, field variances, and missing-field markers
+- Clustered investigation with batch/window checks, evidence-based confidence, and mandatory human review
+- Model investigations cite validated evidence IDs and separate facts, hypotheses, and verification steps
 - Optional Groq or OpenAI-compatible LLM enrichment
 - SQLite default; PostgreSQL supported through SQLAlchemy
 - Docker Compose PostgreSQL deployment

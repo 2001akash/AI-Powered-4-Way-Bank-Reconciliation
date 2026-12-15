@@ -58,7 +58,7 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
         if minor_units:
             df["amount"] = df["amount"] / 100
     else:
-        df["amount"] = 0.0
+        df["amount"] = None
 
     if "fee" in df.columns:
         df["fee"] = pd.to_numeric(df["fee"], errors="coerce")
@@ -76,6 +76,8 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
     for col in ("status", "channel", "description"):
         if col not in df.columns:
             df[col] = ""
+        else:
+            df[col] = df[col].fillna("").astype(str)
 
     df = df.drop_duplicates()
     df["row_number"] = range(1, len(df) + 1)

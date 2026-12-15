@@ -18,6 +18,97 @@ MAX_GUARDS = {
     "timing_tolerance_hours": 168,
 }
 
+BATCH_ID_FIELDS = (
+    "batch",
+    "batch_id",
+    "batch_number",
+    "batch_ref",
+    "batch_reference",
+    "file_id",
+    "settlement_batch",
+    "settlement_batch_id",
+    "settlement_batch_number",
+)
+
+
+def _build_evidence(urn: str, sources: dict) -> list[dict]:
+    evidence = []
+    for source, record in sources.items():
+        if record is None:
+            evidence.append({
+                "evidence_id": f"{urn}:{source}:record_presence",
+                "urn": urn,
+                "source": source,
+                "field": "record_presence",
+                "observed_value": "missing",
+                "reference_value": "feed has no row for this URN",
+            })
+            continue
+
+        row_number = record.get("row_number")
+        for field in ("channel",):
+            value = str(record.get(field) or "").strip()
+            evidence.append({
+                "evidence_id": f"{urn}:{source}:{field}",
+                "urn": urn,
+                "source": source,
+                "row_number": row_number,
+                "field": field,
+                "observed_value": value or None,
+                "availability": "available" if value else "unavailable_in_source_data",
+            })
+        for field in BATCH_ID_FIELDS:
+            value = record.get(field)
+            if value is not None and pd.notna(value) and str(value).strip():
+                evidence.append({
+                    "evidence_id": f"{urn}:{source}:{field}",
+                    "urn": urn,
+                    "source": source,
+                    "row_number": row_number,
+                    "field": field,
+                    "observed_value": str(value).strip(),
+                })
+
+    for field in ("amount", "fee", "timestamp"):
+        samples = []
+        for source, record in sources.items():
+            if record is None:
+                continue
+            value = record.get(field)
+            if value is None or pd.isna(value):
+                continue
+            if field == "timestamp":
+                value = pd.Timestamp(value).isoformat()
+            else:
+                value = float(value)
+            samples.append((source, value, record.get("row_number")))
+
+        if not samples:
+            continue
+        reference_source, reference_value, _ = samples[0]
+        for source, value, row_number in samples:
+            item = {
+                "evidence_id": f"{urn}:{source}:{field}",
+                "urn": urn,
+                "source": source,
+                "row_number": row_number,
+                "field": field,
+                "observed_value": value,
+            }
+            if len(samples) > 1:
+                item["reference_source"] = reference_source
+                item["reference_value"] = reference_value
+                if field == "timestamp":
+                    item["variance_hours"] = round(
+                        (pd.Timestamp(value) - pd.Timestamp(reference_value)).total_seconds() / 3600,
+                        2,
+                    )
+                else:
+                    item["variance"] = round(value - reference_value, 2)
+            evidence.append(item)
+    return evidence
+
+
 def parse_natural_language(text: str) -> dict:
     text = text.lower().strip()
     if not text:
@@ -78,10 +169,20 @@ def reconcile(feeds: dict[str, pd.DataFrame], config: dict) -> list[dict]:
         if missing:
             reasons.append("Missing source: " + ", ".join(missing))
 
-        amounts = [float(r["amount"]) for r in sources.values() if r is not None]
-        if amounts:
-            base = amounts[0]
-            max_amount_diff = max(abs(x - base) for x in amounts)
+        missing_amount = [
+            name for name, record in sources.items()
+            if record is not None and pd.isna(record.get("amount"))
+        ]
+        if missing_amount:
+            reasons.append("Missing amount: " + ", ".join(missing_amount))
+
+        amounts = [
+            float(record["amount"])
+            for record in sources.values()
+            if record is not None and not pd.isna(record.get("amount"))
+        ]
+        if len(amounts) > 1:
+            max_amount_diff = max(amounts) - min(amounts)
             variance["amount_max_diff"] = round(max_amount_diff, 2)
             if max_amount_diff > config["amount_tolerance"]:
                 reasons.append("Amount variance exceeds tolerance")
@@ -91,7 +192,7 @@ def reconcile(feeds: dict[str, pd.DataFrame], config: dict) -> list[dict]:
             for r in sources.values()
             if r is not None and r.get("fee") is not None and pd.notna(r["fee"])
         ]
-        if fees:
+        if len(fees) > 1:
             base_fee = max(fees)
             fee_diff_pct = 0 if base_fee == 0 else abs(base_fee - min(fees)) / abs(base_fee) * 100
             variance["fee_diff_pct"] = round(fee_diff_pct, 2)
@@ -99,7 +200,7 @@ def reconcile(feeds: dict[str, pd.DataFrame], config: dict) -> list[dict]:
                 reasons.append("Fee variance exceeds tolerance")
 
         timestamps = [r["timestamp"] for r in sources.values() if r is not None and pd.notna(r.get("timestamp"))]
-        if timestamps:
+        if len(timestamps) > 1:
             normalized = [pd.Timestamp(x) for x in timestamps]
             timing_hours = (max(normalized) - min(normalized)).total_seconds() / 3600
             variance["timing_hours"] = round(timing_hours, 2)
@@ -113,8 +214,16 @@ def reconcile(feeds: dict[str, pd.DataFrame], config: dict) -> list[dict]:
         if config["require_all_four_sources"] and len(present) != 4:
             status = "Unmatch"
 
+        evidence = _build_evidence(urn, sources)
         for record in sources.values():
             if record:
                 record.pop("timestamp", None)
-        results.append({"urn": urn, "status": status, "reasons": reasons, "sources": sources, "variance": variance})
+        results.append({
+            "urn": urn,
+            "status": status,
+            "reasons": reasons,
+            "sources": sources,
+            "variance": variance,
+            "evidence": evidence,
+        })
     return results
