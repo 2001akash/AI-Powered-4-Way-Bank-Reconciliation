@@ -28,6 +28,17 @@ templates = Jinja2Templates(directory="templates")
 ACTIVE_CONFIG = dict(DEFAULT_CONFIG)
 LATEST_RESULTS: list[dict] = []
 LATEST_INVESTIGATIONS: list[dict] = []
+DEMO_REVIEWERS = {
+    "Finance Operations Analyst",
+    "Finance Operations Manager",
+    "Reconciliation Supervisor",
+}
+DEMO_ASSIGNEES = {
+    "Finance Operations Analyst",
+    "Core Banking Analyst",
+    "General Ledger Analyst",
+    "Settlement Operations Analyst",
+}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -71,7 +82,7 @@ def _review_event_payload(event: ReviewAuditEvent) -> dict:
         "reason": event.reason,
         "previous_status": event.previous_status,
         "new_status": event.new_status,
-        "created_at": event.created_at.isoformat() if event.created_at else None,
+        "created_at": event.created_at,
     }
 
 
@@ -183,7 +194,7 @@ async def get_investigation_review(investigation_id: int):
             "investigation_id": investigation_id,
             "status": state.status,
             "assigned_to": state.assigned_to,
-            "updated_at": state.updated_at.isoformat() if state.updated_at else None,
+            "updated_at": state.updated_at,
             "audit_events": [_review_event_payload(event) for event in events],
         }
     finally:
@@ -198,16 +209,22 @@ async def update_investigation_review(investigation_id: int, payload: dict):
     reason = payload.get("reason", "")
     if action not in {"approve", "reject", "assign", "resolve"}:
         raise HTTPException(status_code=422, detail="Action must be approve, reject, assign, or resolve")
-    if not isinstance(actor, str) or not actor.strip() or len(actor.strip()) > 100:
-        raise HTTPException(status_code=422, detail="Reviewer name is required and must be at most 100 characters")
+    if not isinstance(actor, str) or actor.strip() not in DEMO_REVIEWERS:
+        raise HTTPException(status_code=422, detail="Select a valid demo reviewer")
     if not isinstance(reason, str) or len(reason) > 1000:
         raise HTTPException(status_code=422, detail="Reason must be at most 1000 characters")
-    if action in {"approve", "reject", "resolve"} and not reason.strip():
+    reason = reason.strip()
+    if action in {"approve", "reject", "resolve"} and not reason:
         raise HTTPException(status_code=422, detail="A reason is required for this review action")
-    if action == "assign" and (
-        not isinstance(assignee, str) or not assignee.strip() or len(assignee.strip()) > 100
+    if reason and (
+        len(reason) < 10
+        or sum(character.isalpha() for character in reason) < 5
     ):
-        raise HTTPException(status_code=422, detail="Assignee is required and must be at most 100 characters")
+        raise HTTPException(status_code=422, detail="Provide a substantive audit note of at least 10 characters")
+    if action == "assign" and (
+        not isinstance(assignee, str) or assignee.strip() not in DEMO_ASSIGNEES
+    ):
+        raise HTTPException(status_code=422, detail="Select a valid investigation owner")
 
     db = SessionLocal()
     try:
@@ -234,7 +251,7 @@ async def update_investigation_review(investigation_id: int, payload: dict):
         if action == "assign":
             state.assigned_to = assignee.strip()
         state.status = next_status
-        state.updated_at = datetime.now(timezone.utc)
+        state.updated_at = datetime.now(timezone.utc).isoformat()
         event = ReviewAuditEvent(
             investigation_id=investigation_id,
             action=action,

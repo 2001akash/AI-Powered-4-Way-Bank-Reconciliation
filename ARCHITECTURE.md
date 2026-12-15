@@ -39,7 +39,7 @@ Group by missing-source pattern, root-cause category, channel/bank, and variance
 - Allow only bounded numeric/timing rules and approved key fields.
 - Reject empty, oversized, wrong-format, duplicate, and corrupted feeds.
 - RBAC, TLS, secret manager, encryption at rest, masking, and immutable audit logs.
-- The POC has persisted assign/approve/reject/resolve states and append-only audit events, but reviewer names are unauthenticated demo input. Production workflow requires authenticated actors, authorization, durable audit controls, and schema migrations.
+- The POC has persisted assign/approve/reject/resolve states and append-only audit events, but reviewer roles are unauthenticated demo selections. Production workflow requires authenticated actors, authorization, durable audit controls, and schema migrations.
 - No LLM action directly changes financial data.
 
 ## LLMOps, resilience, and evaluation

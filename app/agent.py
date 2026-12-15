@@ -42,16 +42,18 @@ _MODEL_METRICS = {
     "active_requests": 0,
     "max_observed_concurrent_requests": 0,
     "last_http_status": None,
+    "last_rate_limit_retry_after": None,
     "usage_by_model": {},
 }
 
 
-def _record_request_attempt(status_code: int | None) -> None:
+def _record_request_attempt(status_code: int | None, retry_after: str | None = None) -> None:
     with _MODEL_METRICS_LOCK:
         _MODEL_METRICS["request_attempts"] += 1
         _MODEL_METRICS["last_http_status"] = status_code
         if status_code == 429:
             _MODEL_METRICS["rate_limit_responses"] += 1
+            _MODEL_METRICS["last_rate_limit_retry_after"] = retry_after
 
 
 def _record_rate_limit_retry() -> None:
@@ -136,6 +138,11 @@ def get_model_metrics() -> dict:
             for model, usage in _MODEL_METRICS["usage_by_model"].items()
         }
         metrics["max_concurrent_model_requests"] = MAX_CONCURRENT_MODEL_REQUESTS
+        rate_limit_responses = metrics["rate_limit_responses"]
+        request_attempts = metrics["request_attempts"]
+        rate_limit_ratio = rate_limit_responses / request_attempts if request_attempts else 0.0
+        metrics["rate_limit_ratio"] = round(rate_limit_ratio, 3)
+        metrics["rate_limit_alert"] = rate_limit_responses >= 3 and rate_limit_ratio >= 0.5
     return metrics
 
 
@@ -172,7 +179,10 @@ async def _post_with_rate_limit_retries(
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            _record_request_attempt(exc.response.status_code)
+            _record_request_attempt(
+                exc.response.status_code,
+                exc.response.headers.get("Retry-After"),
+            )
             if exc.response.status_code != 429 or retries >= MAX_RATE_LIMIT_RETRIES:
                 raise
             delay = _retry_delay(exc.response.headers.get("Retry-After"), retries)

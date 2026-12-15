@@ -483,6 +483,25 @@ def test_retry_delay_uses_exponential_jitter_and_http_date(monkeypatch):
     assert 0 < delay <= 30
 
 
+def test_provider_metrics_alert_on_high_rate_limit_ratio():
+    from app import agent
+
+    with agent._MODEL_METRICS_LOCK:
+        previous_attempts = agent._MODEL_METRICS["request_attempts"]
+        previous_rate_limits = agent._MODEL_METRICS["rate_limit_responses"]
+        agent._MODEL_METRICS["request_attempts"] = 15
+        agent._MODEL_METRICS["rate_limit_responses"] = 11
+    try:
+        metrics = get_model_metrics()
+    finally:
+        with agent._MODEL_METRICS_LOCK:
+            agent._MODEL_METRICS["request_attempts"] = previous_attempts
+            agent._MODEL_METRICS["rate_limit_responses"] = previous_rate_limits
+
+    assert metrics["rate_limit_ratio"] == 0.733
+    assert metrics["rate_limit_alert"] is True
+
+
 def test_rate_limit_exhaustion_keeps_deterministic_fallback(monkeypatch):
     import httpx
 
@@ -733,12 +752,38 @@ def test_review_workflow_persists_state_and_audit_history(monkeypatch):
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
         ) as client:
+            invalid_reviewer = await client.post(
+                f"/api/investigations/{investigation_id}/review",
+                json={
+                    "action": "assign",
+                    "actor": "kl;'",
+                    "assignee": "Settlement Operations Analyst",
+                    "reason": "Route to the ledger operations team",
+                },
+            )
+            invalid_assignee = await client.post(
+                f"/api/investigations/{investigation_id}/review",
+                json={
+                    "action": "assign",
+                    "actor": "Finance Operations Analyst",
+                    "assignee": "kl;'",
+                    "reason": "Route to the ledger operations team",
+                },
+            )
+            invalid_reason = await client.post(
+                f"/api/investigations/{investigation_id}/review",
+                json={
+                    "action": "reject",
+                    "actor": "Finance Operations Analyst",
+                    "reason": "njkml;..",
+                },
+            )
             assigned = await client.post(
                 f"/api/investigations/{investigation_id}/review",
                 json={
                     "action": "assign",
-                    "actor": "interview-reviewer",
-                    "assignee": "finance-ops",
+                    "actor": "Finance Operations Analyst",
+                    "assignee": "Settlement Operations Analyst",
                     "reason": "Route to the ledger operations team",
                 },
             )
@@ -746,7 +791,7 @@ def test_review_workflow_persists_state_and_audit_history(monkeypatch):
                 f"/api/investigations/{investigation_id}/review",
                 json={
                     "action": "approve",
-                    "actor": "interview-reviewer",
+                    "actor": "Finance Operations Analyst",
                     "reason": "Evidence reviewed",
                 },
             )
@@ -754,7 +799,7 @@ def test_review_workflow_persists_state_and_audit_history(monkeypatch):
                 f"/api/investigations/{investigation_id}/review",
                 json={
                     "action": "resolve",
-                    "actor": "interview-reviewer",
+                    "actor": "Finance Operations Analyst",
                     "reason": "Source posting corrected",
                 },
             )
@@ -762,20 +807,41 @@ def test_review_workflow_persists_state_and_audit_history(monkeypatch):
                 f"/api/investigations/{investigation_id}/review",
                 json={
                     "action": "approve",
-                    "actor": "interview-reviewer",
+                    "actor": "Finance Operations Analyst",
                     "reason": "Attempt to approve a resolved issue",
                 },
             )
             history = await client.get(
                 f"/api/investigations/{investigation_id}/review"
             )
-            return assigned, approved, resolved, invalid_transition, history
+            return (
+                invalid_reviewer,
+                invalid_assignee,
+                invalid_reason,
+                assigned,
+                approved,
+                resolved,
+                invalid_transition,
+                history,
+            )
 
-    assigned, approved, resolved, invalid_transition, history = asyncio.run(perform_review())
+    (
+        invalid_reviewer,
+        invalid_assignee,
+        invalid_reason,
+        assigned,
+        approved,
+        resolved,
+        invalid_transition,
+        history,
+    ) = asyncio.run(perform_review())
 
+    assert invalid_reviewer.status_code == 422
+    assert invalid_assignee.status_code == 422
+    assert invalid_reason.status_code == 422
     assert assigned.status_code == 200
     assert assigned.json()["status"] == "assigned"
-    assert assigned.json()["assigned_to"] == "finance-ops"
+    assert assigned.json()["assigned_to"] == "Settlement Operations Analyst"
     assert approved.json()["status"] == "approved"
     assert resolved.json()["status"] == "resolved"
     assert invalid_transition.status_code == 409
@@ -791,6 +857,8 @@ def test_review_workflow_persists_state_and_audit_history(monkeypatch):
         "assigned",
         "approved",
     ]
+    assert history_data["updated_at"].endswith("+00:00")
+    assert all(event["created_at"].endswith("+00:00") for event in history_data["audit_events"])
 
 
 def test_concurrent_investigations_respect_provider_limit(monkeypatch):

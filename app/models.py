@@ -36,7 +36,7 @@ class InvestigationReviewState(Base):
     investigation_id = Column(ForeignKey("investigations.id"), unique=True, index=True)
     status = Column(String(32), default="pending_review", nullable=False)
     assigned_to = Column(String(100), nullable=True)
-    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(String(40), default=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class ReviewAuditEvent(Base):
@@ -49,4 +49,4 @@ class ReviewAuditEvent(Base):
     reason = Column(String(1000), nullable=False)
     previous_status = Column(String(32), nullable=False)
     new_status = Column(String(32), nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    created_at = Column(String(40), default=lambda: datetime.now(timezone.utc).isoformat())
