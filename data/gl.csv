@@ -1,0 +1,5 @@
+reference,value,commission,value_date,posting_status,description
+100000000001,125.50,2.08,2026-12-15 00:10:00,approved,Settlement batch A
+100000000002,80.00,1.19,2026-12-15 00:12:00,approved,Settlement batch A
+100000000003,46.25,0.75,2026-12-15 08:45:00,approved,Fee posting variance
+100000000006,300.00,4.50,2026-12-15 13:00:00,approved,Dropped ERP reconciliation test

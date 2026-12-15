@@ -1,0 +1,5 @@
+transaction_id,transaction_amount,processing_fee,posting_date,txn_status,merchant_channel
+100000000001,12550,210,2026-12-15 00:02:00,posted,POS
+100000000002,8000,120,2026-12-15 00:06:00,posted,Online
+100000000003,4575,75,2026-12-15 08:31:00,posted,POS
+100000000004,99999,1500,2026-12-15 10:01:00,posted,Mobile

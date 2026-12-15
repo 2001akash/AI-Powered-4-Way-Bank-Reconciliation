@@ -1,0 +1,84 @@
+Case Study: AI-Powered 4-Way Bank
+Reconciliation
+
+1. Business & Problem Context
+A mid-to-large commercial bank processes hundreds of thousands of daily payment transactions across four
+independent internal and external systems. At the end of each settlement cycle, Finance Operations and Treasury
+teams must reconcile these four streams to ensure every transaction is accounted for, fees are accurate, and cash
+has settled:
+1. Payment Gateway / Card Switch Feed: High-volume authorization and clearing logs from digital/POS channels
+   (amounts may be in minor units such as cents, timestamps in varied formats).
+2. Core Banking / Channel Subledger: Internal transaction and customer/merchant account postings.
+3. General Ledger (GL / ERP): Approved accounting journal entries and revenue/fee postings.
+4. Clearing & Settlement Statement (e.g., MT940 / ISO 20022): Settled cash lines from correspondent/central
+   clearing banks, where the unique transaction reference (e.g., a 12-digit URN/RRN) is often embedded inside
+   an unstructured description string rather than a dedicated column.
+
+Real-World Challenges
+•   Heterogeneous Feeds: Files arrive in Excel, CSV, delimited text, or Parquet, sometimes with missing headers,
+    inconsistent date formats, duplicate uploads, or corrupted bytes.
+•   Complex Discrepancies: Transactions fail to match due to acquiring/interchange fee deductions, near-
+    midnight cutoff timing differences (T+1 settlement), dropped ERP batch postings, reversals/chargebacks, or
+    misallocated branch/account codes.
+•   Manual Bottleneck: Operations analysts spend hours writing ad-hoc SQL, tuning matching tolerances, and
+    manually investigating thousands of exception rows.
+
+
+
+
+2. Expectations
+You are asked to design and build a working Proof of Concept (POC) for an AI-Powered 4-Way Bank Reconciliation
+Platform that automates ingestion, schema discovery, rule configuration, matching, and exception investigation.
+We want to evaluate both your solutioning/architectural thinking and your hands-on AI & backend engineering
+capabilities.
+
+
+3. Part 1 - Solutioning & Architecture Design
+Provide a concise Architecture Design Document explaining how you would design this system for production
+scale (1Cr+ daily transactions):
+5. End-to-End System Architecture
+6. Matching Engine
+7. Scalable Agentic Investigation
+8. Guardrails, Security & Human-in-the-Loop (HITL)
+9. LLMOps, Resilience & Evaluation
+
+
+4. Part 2 - Hands-On POC Development
+Build a runnable Recon AI POC
+Preferred Tech Stack: Python + FastAPI + PostgreSQL + OpenAI-compatible LLM client; a lightweight UI
+
+
+
+Core Capabilities to Build
+1. Intelligent File Ingestion & AI Schema Agent
+•   Accept multi-format files across the banking feeds.
+•   Validations
+
+2. AI Matching Configurator & Natural Language Rule Engine
+•   Automatically identify matching parameters across sources
+•   Provide an endpoint/interface where an analyst can refine matching rules in Natural Language (e.g., "Allow a
+    1-day timing difference around midnight and up to 1.5% card processing fee variance").
+•   Guardrails
+
+3. 4-Way Reconciliation Engine
+•   Execute a 4-way matching pipeline driven by the active configuration.
+•   Classify every transaction into clear statuses (e.g., Match, Unmatch).
+•   Identify the Unmatch reasons
+
+4. Clustered, Grounded AI Investigation Agent
+•   Group unmatched transactions into root-cause clusters (e.g., by status, bank/channel, and variance pattern)
+    so systemic issues are investigated once per cluster rather than per row.
+•   Implement an investigation agent to produce a structured root-cause analysis and corrective action plan for
+    unmatch records.
+
+5. Sample Data
+•   Please create sample data and use it.
+
+
+5. Deliverables & Evaluation Criteria
+Deliverables
+10. Architecture & Solution document
+11. Source Code
+12. Demonstration of working POC to interview pannel
+13. README.md with setup instructions, how to run the POC & tests, and key design trade-offs.
+

@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Recon AI</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><main><header><div><p class="eyebrow">FINANCE OPERATIONS</p><h1>Recon AI</h1></div><span id="health" class="badge">Connecting</span></header>
+<section class="grid"><article><h2>1. Matching rules</h2><textarea id="rules" rows="4">Allow a 1-day timing difference around midnight and up to 1.5% card processing fee variance</textarea><button onclick="saveRules()">Apply natural-language rules</button><pre id="config"></pre></article>
+<article><h2>2. Four feeds</h2><form id="upload"><label>Gateway / card switch<input type="file" name="gateway" required></label><label>Core banking / subledger<input type="file" name="core" required></label><label>General ledger<input type="file" name="gl" required></label><label>Clearing / settlement<input type="file" name="clearing" required></label><button type="submit">Run 4-way reconciliation</button></form></article></section>
+<section><h2>Reconciliation summary</h2><div id="summary" class="summary"><div><strong id="total">—</strong><span>Total</span></div><div><strong id="match">—</strong><span>Match</span></div><div><strong id="unmatch">—</strong><span>Unmatch</span></div><div><strong id="clusters">—</strong><span>Clusters</span></div></div><div id="results" class="table-wrap"></div></section>
+<section><h2>Grounded investigation</h2><div id="investigations"></div></section></main><script src="/static/app.js"></script></body></html>
