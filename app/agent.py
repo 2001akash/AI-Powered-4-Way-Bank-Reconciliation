@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import copy
+import hashlib
 import json
 import os
+import random
 import re
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from math import isfinite
 from pathlib import Path
+from threading import Lock
 
 import httpx
 import pandas as pd
@@ -13,6 +21,213 @@ from dotenv import load_dotenv
 from app.matching import BATCH_ID_FIELDS, DEFAULT_CONFIG
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+MAX_RATE_LIMIT_RETRIES = 3
+MAX_CACHED_INVESTIGATIONS = 128
+MAX_CONCURRENT_MODEL_REQUESTS = 3
+INVESTIGATION_PROMPT_VERSION = "2026-12-15-v2"
+_INVESTIGATION_CACHE = OrderedDict()
+_INVESTIGATION_CACHE_LOCK = asyncio.Lock()
+_MODEL_REQUEST_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_MODEL_REQUESTS)
+_MODEL_METRICS_LOCK = Lock()
+_MODEL_METRICS = {
+    "request_attempts": 0,
+    "successful_investigations": 0,
+    "deterministic_fallbacks": 0,
+    "rate_limit_responses": 0,
+    "rate_limit_retries": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "total_tokens": 0,
+    "active_requests": 0,
+    "max_observed_concurrent_requests": 0,
+    "last_http_status": None,
+    "usage_by_model": {},
+}
+
+
+def _record_request_attempt(status_code: int | None) -> None:
+    with _MODEL_METRICS_LOCK:
+        _MODEL_METRICS["request_attempts"] += 1
+        _MODEL_METRICS["last_http_status"] = status_code
+        if status_code == 429:
+            _MODEL_METRICS["rate_limit_responses"] += 1
+
+
+def _record_rate_limit_retry() -> None:
+    with _MODEL_METRICS_LOCK:
+        _MODEL_METRICS["rate_limit_retries"] += 1
+
+
+def _record_fallback() -> None:
+    with _MODEL_METRICS_LOCK:
+        _MODEL_METRICS["deterministic_fallbacks"] += 1
+
+
+def _record_active_request(delta: int) -> None:
+    with _MODEL_METRICS_LOCK:
+        _MODEL_METRICS["active_requests"] += delta
+        _MODEL_METRICS["max_observed_concurrent_requests"] = max(
+            _MODEL_METRICS["max_observed_concurrent_requests"],
+            _MODEL_METRICS["active_requests"],
+        )
+
+
+def _normalize_provider_usage(usage: object) -> dict[str, int]:
+    if not isinstance(usage, dict):
+        return {}
+    aliases = {
+        "prompt_tokens": ("prompt_tokens", "input_tokens"),
+        "completion_tokens": ("completion_tokens", "output_tokens"),
+        "total_tokens": ("total_tokens",),
+    }
+    counts = {}
+    for output_name, input_names in aliases.items():
+        value = next((usage[name] for name in input_names if name in usage), None)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            counts[output_name] = value
+    return counts
+
+
+def _provider_rate_limit_headers(response: httpx.Response) -> dict[str, str]:
+    headers = getattr(response, "headers", {})
+    header_names = (
+        "retry-after",
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-reset-tokens",
+    )
+    return {
+        name: str(headers[name])[:80]
+        for name in header_names
+        if name in headers
+    }
+
+
+def _record_provider_usage(model: str, usage: dict[str, int]) -> None:
+    with _MODEL_METRICS_LOCK:
+        model_usage = _MODEL_METRICS["usage_by_model"].setdefault(
+            model,
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        )
+        for token_type in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            token_count = usage.get(token_type, 0)
+            _MODEL_METRICS[token_type] += token_count
+            model_usage[token_type] += token_count
+
+
+def _record_successful_investigation() -> None:
+    with _MODEL_METRICS_LOCK:
+        _MODEL_METRICS["successful_investigations"] += 1
+
+
+def get_model_metrics() -> dict:
+    with _MODEL_METRICS_LOCK:
+        metrics = {
+            key: value
+            for key, value in _MODEL_METRICS.items()
+            if key != "usage_by_model"
+        }
+        metrics["usage_by_model"] = {
+            model: dict(usage)
+            for model, usage in _MODEL_METRICS["usage_by_model"].items()
+        }
+        metrics["max_concurrent_model_requests"] = MAX_CONCURRENT_MODEL_REQUESTS
+    return metrics
+
+
+def _retry_delay(retry_after: str | None, attempt: int) -> float:
+    if retry_after:
+        try:
+            seconds = float(retry_after)
+            if isfinite(seconds):
+                return max(0.0, seconds)
+        except ValueError:
+            try:
+                retry_time = parsedate_to_datetime(retry_after)
+                if retry_time.tzinfo is None:
+                    retry_time = retry_time.replace(tzinfo=timezone.utc)
+                return max(0.0, (retry_time - datetime.now(timezone.utc)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return (2 ** attempt) + random.random()
+
+
+async def _post_with_rate_limit_retries(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict,
+    payload: dict,
+) -> tuple[httpx.Response, int]:
+    retries = 0
+    while True:
+        try:
+            response = await client.post(url, headers=headers, json=payload)
+        except httpx.RequestError:
+            _record_request_attempt(None)
+            raise
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            _record_request_attempt(exc.response.status_code)
+            if exc.response.status_code != 429 or retries >= MAX_RATE_LIMIT_RETRIES:
+                raise
+            delay = _retry_delay(exc.response.headers.get("Retry-After"), retries)
+            await asyncio.sleep(delay)
+            retries += 1
+            _record_rate_limit_retry()
+        else:
+            _record_request_attempt(getattr(response, "status_code", 200))
+            return response, retries
+
+
+def _investigation_cache_key(
+    base_url: str,
+    model: str,
+    api_key: str,
+    rows: list[dict],
+    config: dict,
+    prompt: str,
+    analysis: dict,
+) -> str:
+    evidence_version = [
+        {
+            "urn": str(row["urn"]),
+            "evidence": sorted(
+                row.get("evidence", []),
+                key=lambda item: item.get("evidence_id", ""),
+            ),
+        }
+        for row in sorted(rows, key=lambda item: str(item["urn"]))
+    ]
+    payload = json.dumps(
+        {
+            "schema": INVESTIGATION_PROMPT_VERSION,
+            "base_url": base_url,
+            "model": model,
+            "provider_identity": hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
+            "transaction_ids": sorted(str(row["urn"]) for row in rows),
+            "evidence_version": hashlib.sha256(
+                json.dumps(evidence_version, sort_keys=True, ensure_ascii=True).encode("utf-8")
+            ).hexdigest(),
+            "active_matching_rules": config,
+            "prompt_hash": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "analysis": analysis,
+        },
+        sort_keys=True,
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _has_channel(record: dict | None) -> bool:
+    if record is None:
+        return False
+    channel = record.get("channel")
+    return channel is not None and not pd.isna(channel) and bool(str(channel).strip())
 
 
 def cluster_results(results: list[dict]) -> dict[str, list[dict]]:
@@ -38,7 +253,7 @@ def cluster_results(results: list[dict]) -> dict[str, list[dict]]:
             row_channels = {
                 str(record.get("channel", "")).strip()
                 for record in row["sources"].values()
-                if record and record.get("channel")
+                if _has_channel(record)
             }
             channels.update(row_channels or {"Unknown"})
         channels = sorted(channels)
@@ -137,6 +352,7 @@ def batch_level_analysis(rows: list[dict], pattern: str) -> dict | None:
 
 def calculate_confidence(rows: list[dict], pattern: str, config: dict, batch_analysis: dict | None) -> dict:
     source_coverage = []
+    channel_coverage = []
     expected_fields = 0
     observed_fields = set()
     consistency_signatures = []
@@ -146,6 +362,12 @@ def calculate_confidence(rows: list[dict], pattern: str, config: dict, batch_ana
         sources = row.get("sources", {})
         present = [name for name, record in sources.items() if record is not None]
         source_coverage.append(len(present) / max(len(sources), 1))
+        available_channels = [
+            record.get("channel")
+            for record in sources.values()
+            if _has_channel(record)
+        ]
+        channel_coverage.append(len(available_channels) / len(present) if present else 0.0)
         expected_fields += len(present) * 2
         for item in row.get("evidence", []):
             if item.get("field") in {"amount", "timestamp"}:
@@ -165,6 +387,7 @@ def calculate_confidence(rows: list[dict], pattern: str, config: dict, batch_ana
                 agreement_checks.append(row["variance"][variance_name] <= tolerance)
 
     source_score = sum(source_coverage) / len(source_coverage) if source_coverage else 0.0
+    channel_score = sum(channel_coverage) / len(channel_coverage) if channel_coverage else 0.0
     field_score = len(observed_fields) / expected_fields if expected_fields else 0.0
     agreement_score = (
         sum(agreement_checks) / len(agreement_checks)
@@ -174,7 +397,7 @@ def calculate_confidence(rows: list[dict], pattern: str, config: dict, batch_ana
         (consistency_signatures.count(signature) for signature in set(consistency_signatures)),
         default=0,
     )
-    consistency_score = most_common_signature / len(rows) if rows else 0.0
+    consistency_score = most_common_signature / len(rows) if len(rows) > 1 else 0.0
     batch_score = (
         batch_analysis["batch_identifier_coverage"]
         if pattern == "missing_source" and batch_analysis
@@ -183,21 +406,30 @@ def calculate_confidence(rows: list[dict], pattern: str, config: dict, batch_ana
     score = (
         0.20 * source_score
         + 0.10 * field_score
-        + 0.40 * agreement_score
+        + 0.05 * channel_score
+        + 0.35 * agreement_score
         + 0.10 * consistency_score
         + 0.20 * batch_score
     )
-    level = "high" if score >= 0.8 else "medium" if score >= 0.6 else "low"
+    corroborated = len(rows) > 1
+    level = (
+        "high" if corroborated and score >= 0.8
+        else "medium" if corroborated and score >= 0.6
+        else "low"
+    )
     return {
         "confidence": level,
         "confidence_score": round(score, 2),
         "confidence_basis": {
             "source_coverage": round(source_score, 2),
             "amount_and_timestamp_completeness": round(field_score, 2),
+            "channel_completeness": round(channel_score, 2),
             "within_tolerance_source_agreement": round(agreement_score, 2),
             "cluster_consistency": round(consistency_score, 2),
             "batch_identifier_coverage": round(batch_score, 2),
             "comparison_checks": len(agreement_checks),
+            "transaction_count": len(rows),
+            "cross_transaction_corroboration": corroborated,
             "score_interpretation": "Evidence quality score, not probability that a root-cause hypothesis is true.",
         },
     }
@@ -254,6 +486,12 @@ def deterministic_analysis(cluster_key: str, rows: list[dict], config: dict) -> 
             evidence.append(item)
             if len(evidence) >= 200:
                 break
+    temporal_evidence = [
+        item
+        for row in rows
+        for item in row.get("evidence", [])
+        if item.get("field") == "timestamp"
+    ][:200]
     actions = {
         "missing_source": ["Confirm upstream file completeness", "Reprocess the missing feed and verify batch acknowledgements"],
         "fee": ["Reconcile fee settlement schedule", "Escalate abnormal interchange/acquirer deductions"],
@@ -262,6 +500,17 @@ def deterministic_analysis(cluster_key: str, rows: list[dict], config: dict) -> 
     }
     batch_analysis = batch_level_analysis(rows, pattern)
     confidence = calculate_confidence(rows, pattern, config, batch_analysis)
+    record_presence = {
+        row["urn"]: {name: record is not None for name, record in row.get("sources", {}).items()}
+        for row in rows
+    }
+    channel_completeness = {
+        row["urn"]: {
+            name: _has_channel(record)
+            for name, record in row.get("sources", {}).items()
+        }
+        for row in rows
+    }
     channel_names = {item.strip() for item in channel.split(",")}
     if "Unknown" in channel_names and len(channel_names) == 1:
         channel_availability = "unavailable_in_source_data"
@@ -283,6 +532,9 @@ def deterministic_analysis(cluster_key: str, rows: list[dict], config: dict) -> 
         "root_cause_hypothesis": root_cause,
         "facts": facts,
         "evidence": evidence,
+        "temporal_evidence": temporal_evidence,
+        "record_presence": record_presence,
+        "channel_completeness": channel_completeness,
         "channel_availability": channel_availability,
         "batch_analysis": batch_analysis,
         "configured_tolerances": {
@@ -299,6 +551,19 @@ def deterministic_analysis(cluster_key: str, rows: list[dict], config: dict) -> 
     }
 
 
+def _contains_timestamp_literal(value: str) -> bool:
+    patterns = (
+        r"\b\d{4}-\d{2}-\d{2}\b",
+        r"\b\d{1,2}/\d{1,2}/\d{2,4}\b",
+        r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
+        r"Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:,\s*\d{4})?\b",
+        r"\b\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+        r"Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\s+\d{4})?\b",
+        r"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*(?:UTC|GMT))?\b",
+    )
+    return any(re.search(pattern, value, flags=re.IGNORECASE) for pattern in patterns)
+
+
 def parse_model_response(
     text: str,
     valid_evidence_ids: set[str],
@@ -312,30 +577,64 @@ def parse_model_response(
 
     if not isinstance(response, dict):
         raise ValueError("Model response must be a JSON object")
+    expected_fields = {
+        "fact_refs",
+        "root_cause_hypothesis",
+        "root_cause_evidence_refs",
+        "recommended_actions",
+        "verification_steps",
+    }
+    if set(response) != expected_fields:
+        raise ValueError("Model response did not match the investigation schema")
     root_cause = response.get("root_cause_hypothesis")
     fact_refs = response.get("fact_refs")
-    evidence_refs = response.get("evidence_refs")
+    root_evidence_refs = response.get("root_cause_evidence_refs")
     actions = response.get("recommended_actions")
     verification_steps = response.get("verification_steps")
+
+    def valid_refs(refs: object) -> bool:
+        return (
+            isinstance(refs, list)
+            and bool(refs)
+            and all(isinstance(item, str) and item in valid_evidence_ids for item in refs)
+        )
+
+    def valid_claims(claims: object, text_field: str) -> bool:
+        return isinstance(claims, list) and all(
+            isinstance(claim, dict)
+            and set(claim) == {text_field, "evidence_refs"}
+            and isinstance(claim.get(text_field), str)
+            and bool(claim[text_field].strip())
+            and not _contains_timestamp_literal(claim[text_field])
+            and valid_refs(claim.get("evidence_refs"))
+            for claim in claims
+        )
+
     if (
         not isinstance(root_cause, str)
         or not root_cause.strip()
+        or _contains_timestamp_literal(root_cause)
         or not isinstance(fact_refs, list)
         or not fact_refs
         or not all(isinstance(item, str) and item in valid_fact_ids for item in fact_refs)
-        or not isinstance(evidence_refs, list)
-        or not evidence_refs
-        or not all(isinstance(item, str) and item in valid_evidence_ids for item in evidence_refs)
-        or not isinstance(actions, list)
-        or not all(isinstance(item, str) and item.strip() for item in actions)
-        or not isinstance(verification_steps, list)
-        or not all(isinstance(item, str) and item.strip() for item in verification_steps)
+        or not valid_refs(root_evidence_refs)
+        or not valid_claims(actions, "action")
+        or not valid_claims(verification_steps, "step")
     ):
         raise ValueError("Model response did not match the investigation schema")
 
+    evidence_refs = list(dict.fromkeys(
+        root_evidence_refs
+        + [
+            evidence_id
+            for claim in actions + verification_steps
+            for evidence_id in claim["evidence_refs"]
+        ]
+    ))
     return {
         "root_cause_hypothesis": root_cause.strip(),
         "fact_refs": fact_refs,
+        "root_cause_evidence_refs": root_evidence_refs,
         "evidence_refs": evidence_refs,
         "recommended_actions": actions,
         "verification_steps": verification_steps,
@@ -353,6 +652,7 @@ async def investigate(clusters: dict[str, list[dict]], config: dict | None = Non
             deterministic = deterministic_analysis(key, rows, config)
             if not api_key:
                 deterministic["llm_status"] = "No API key configured"
+                deterministic["provider_call_made"] = False
                 results.append(deterministic)
                 continue
             prompt = (
@@ -360,25 +660,56 @@ async def investigate(clusters: dict[str, list[dict]], config: dict | None = Non
                 "Separate confirmed facts from root-cause hypotheses and verification steps. Use only the supplied "
                 "source-derived evidence objects. Compare measured variances with configured tolerances and cite "
                 "fact_id and evidence_id values. Never invent transactions, amounts, channels, batches, or ingestion events. "
+                "Do not include literal dates or clock times in generated claims; cite timestamp evidence IDs instead. "
+                "The application renders the observed timestamps directly from source evidence. "
                 "For a missing-source cluster, assess whether the supplied batch identifiers and processing window "
                 "support one shared failure or leave independent missing postings equally possible. If channel is "
                 "unavailable, say so. A root cause must remain explicitly unverified until verification steps pass. "
                 "Return only JSON with exactly: fact_refs (non-empty array of supplied fact_id values only), "
-                "root_cause_hypothesis (string), "
-                "evidence_refs (non-empty array of supplied evidence_id values only), recommended_actions (array "
-                "of strings), verification_steps (array of strings). The application computes evidence confidence "
-                "and enforces human review; do not make up either.\n"
+                "root_cause_hypothesis (string), root_cause_evidence_refs (non-empty array of supplied evidence_id "
+                "values only), recommended_actions (array of objects with action (string) and non-empty evidence_refs), "
+                "verification_steps (array of objects with step (string) and non-empty evidence_refs). Every generated "
+                "claim must cite evidence that exists in the supplied evidence objects. The application computes "
+                "evidence confidence and enforces human review; do not make up either.\n"
                 "Grounded investigation data:\n"
                 + json.dumps(deterministic, ensure_ascii=True)
             )
+            cache_key = _investigation_cache_key(
+                base_url, model, api_key, rows, config, prompt, deterministic
+            )
+            async with _INVESTIGATION_CACHE_LOCK:
+                cached = _INVESTIGATION_CACHE.get(cache_key)
+                if cached is not None:
+                    _INVESTIGATION_CACHE.move_to_end(cache_key)
+            if cached is not None:
+                deterministic.update(copy.deepcopy(cached))
+                deterministic["cache_hit"] = True
+                deterministic["llm_retries"] = 0
+                deterministic["provider_call_made"] = False
+                deterministic["provider_usage"] = {}
+                deterministic["provider_rate_limits"] = {}
+                results.append(deterministic)
+                continue
             try:
-                response = await client.post(
-                    f"{base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.1},
-                )
-                response.raise_for_status()
-                text = response.json()["choices"][0]["message"]["content"]
+                async with _MODEL_REQUEST_SEMAPHORE:
+                    _record_active_request(1)
+                    try:
+                        response, retries = await _post_with_rate_limit_retries(
+                            client,
+                            f"{base_url}/chat/completions",
+                            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                            payload={
+                                "model": model,
+                                "messages": [{"role": "user", "content": prompt}],
+                                "temperature": 0.1,
+                            },
+                        )
+                    finally:
+                        _record_active_request(-1)
+                response_payload = response.json()
+                provider_usage = _normalize_provider_usage(response_payload.get("usage"))
+                _record_provider_usage(model, provider_usage)
+                text = response_payload["choices"][0]["message"]["content"]
                 valid_evidence_ids = {item["evidence_id"] for item in deterministic["evidence"]}
                 valid_fact_ids = {item["fact_id"] for item in deterministic["facts"]}
                 model_analysis = parse_model_response(text, valid_evidence_ids, valid_fact_ids)
@@ -400,7 +731,28 @@ async def investigate(clusters: dict[str, list[dict]], config: dict | None = Non
                 deterministic["analysis_mode"] = "model_api"
                 deterministic["model"] = model
                 deterministic["grounding"] = "Model-assisted analysis using supplied reconciliation evidence."
+                deterministic["llm_retries"] = retries
+                deterministic["cache_hit"] = False
+                deterministic["provider_call_made"] = True
+                deterministic["provider_usage"] = provider_usage
+                deterministic["provider_rate_limits"] = _provider_rate_limit_headers(response)
+                _record_successful_investigation()
+                cache_value = {
+                    field: copy.deepcopy(deterministic[field])
+                    for field in (
+                        "llm_output",
+                        "analysis_mode",
+                        "model",
+                        "grounding",
+                    )
+                }
+                async with _INVESTIGATION_CACHE_LOCK:
+                    _INVESTIGATION_CACHE[cache_key] = cache_value
+                    _INVESTIGATION_CACHE.move_to_end(cache_key)
+                    while len(_INVESTIGATION_CACHE) > MAX_CACHED_INVESTIGATIONS:
+                        _INVESTIGATION_CACHE.popitem(last=False)
             except httpx.HTTPStatusError as exc:
+                _record_fallback()
                 status_code = exc.response.status_code
                 provider_code = None
                 try:
@@ -414,22 +766,31 @@ async def investigate(clusters: dict[str, list[dict]], config: dict | None = Non
                     401: "invalid or missing API key",
                     403: "API key lacks permission",
                     404: "endpoint or model not found",
-                    429: "rate limit or quota exceeded",
+                    429: "rate limit or quota exceeded after retries",
                 }
                 explanation = explanations.get(status_code, "provider returned an HTTP error")
                 deterministic["analysis_mode"] = "deterministic_fallback"
                 deterministic["model"] = model
+                deterministic["llm_retries"] = MAX_RATE_LIMIT_RETRIES if status_code == 429 else 0
+                deterministic["cache_hit"] = False
+                deterministic["provider_call_made"] = True
                 code_detail = f"; provider code {provider_code}" if provider_code else ""
                 deterministic["llm_status"] = (
                     f"fallback_used: HTTP {status_code} ({explanation}{code_detail})"
                 )
             except ValueError:
+                _record_fallback()
                 deterministic["analysis_mode"] = "deterministic_fallback"
                 deterministic["model"] = model
+                deterministic["cache_hit"] = False
+                deterministic["provider_call_made"] = True
                 deterministic["llm_status"] = "fallback_used: Invalid model response schema"
             except Exception as exc:
+                _record_fallback()
                 deterministic["analysis_mode"] = "deterministic_fallback"
                 deterministic["model"] = model
+                deterministic["cache_hit"] = False
+                deterministic["provider_call_made"] = True
                 deterministic["llm_status"] = f"fallback_used: {type(exc).__name__}"
             results.append(deterministic)
     return results

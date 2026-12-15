@@ -10,9 +10,11 @@ A runnable FastAPI proof of concept covering heterogeneous feed ingestion, schem
 - Bounded natural-language rules with guardrails
 - Match/Unmatch classification and named reasons
 - Source-row evidence with observed/reference values, field variances, and missing-field markers
-- Clustered investigation with batch/window checks, evidence-based confidence, and mandatory human review
-- Model investigations cite validated evidence IDs and separate facts, hypotheses, and verification steps
+- Clustered investigation with batch/window checks, evidence-based confidence, and mandatory human review flagging
+- Model root-cause hypotheses, actions, and verification steps each cite validated source evidence IDs
+- Exact source timestamps are rendered from deterministic evidence; generated claims cannot introduce date/time literals
 - Optional Groq or OpenAI-compatible LLM enrichment
+- Bounded concurrent model requests, rate-limit retries, deterministic fallback, and process-local provider metrics
 - SQLite default; PostgreSQL supported through SQLAlchemy
 - Docker Compose PostgreSQL deployment
 
@@ -37,6 +39,8 @@ Open `http://localhost:8000`. Upload the four files in `data/`:
 
 The sample feeds include two transactions missing from the GL feed so the UI demonstrates multi-transaction exception clustering.
 
+Evidence confidence is a transparent evidence-quality score, not the probability that a root-cause hypothesis is true. It combines record presence (20%), amount/timestamp completeness (10%), channel completeness (5%), within-tolerance source agreement (35%), cluster consistency (10%), and batch-identifier coverage (20%; set to full weight when batch data is not relevant). A single-transaction cluster has no cross-transaction corroboration and is labeled Low. Record presence is reported separately from channel-field completeness.
+
 Optional Groq configuration: edit `.env` and set `GROQ_API_KEY` to your key. The app loads this file at startup; keep it private and restart the app after changing it.
 
 ```bash
@@ -45,7 +49,9 @@ export GROQ_BASE_URL=https://api.groq.com/openai/v1
 export GROQ_MODEL=openai/gpt-oss-20b
 ```
 
-Groq's API is OpenAI-compatible. Get a key from Groq Console and use a currently available Groq chat model. The POC also accepts legacy `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` variables. Without an API key or a valid structured model response, it uses deterministic grounded analysis. Each model investigation includes evidence, recommended actions, confidence, and a human-review flag; the deterministic baseline remains available for comparison.
+Groq's API is OpenAI-compatible. Get a key from Groq Console and use a currently available Groq chat model. The POC also accepts legacy `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` variables. It retries HTTP 429 responses at most three times with exponential backoff and jitter, honoring `Retry-After` when supplied, and falls back to deterministic grounded analysis if the request still fails. At most three model requests run concurrently per process. Successful structured investigations are cached in memory (up to 128 entries) using transaction IDs, source-evidence hash, active rules, prompt version/hash, provider, and model; fallbacks are not cached and entries do not persist across restarts. The UI and `GET /api/model/metrics` expose process-local request, rate-limit, fallback, concurrency, and token-usage totals.
+
+The demo includes assign, approve, reject, and resolve actions with persisted review state and append-only audit events; see `GET`/`POST /api/investigations/{id}/review`. Reviewer names are supplied by the operator and are not authenticated. This workflow is for demonstration only; production use requires authenticated identity, authorization, migrations, and operational audit controls.
 
 ## API examples
 

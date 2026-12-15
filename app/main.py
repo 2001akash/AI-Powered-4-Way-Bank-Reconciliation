@@ -1,15 +1,24 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app.database import engine, SessionLocal
-from app.models import Base, Run, Result, Investigation
+from app.models import (
+    Base,
+    Investigation,
+    InvestigationReviewState,
+    Result,
+    ReviewAuditEvent,
+    Run,
+)
 from app.ingestion import read_file, normalize, schema_discovery
 from app.matching import DEFAULT_CONFIG, parse_natural_language, reconcile
-from app.agent import cluster_results, investigate
+from app.agent import cluster_results, get_model_metrics, investigate
 
 Base.metadata.create_all(bind=engine)
 app = FastAPI(title="Recon AI", version="1.0.0")
@@ -29,6 +38,41 @@ async def dashboard(request: Request):
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "service": "Recon AI POC"}
+
+
+@app.get("/api/model/metrics")
+async def model_metrics():
+    return get_model_metrics()
+
+
+def _ensure_review_state(db, investigation_id: int) -> InvestigationReviewState:
+    state = (
+        db.query(InvestigationReviewState)
+        .filter(InvestigationReviewState.investigation_id == investigation_id)
+        .with_for_update()
+        .first()
+    )
+    if state is None:
+        state = InvestigationReviewState(
+            investigation_id=investigation_id,
+            status="pending_review",
+        )
+        db.add(state)
+        db.flush()
+    return state
+
+
+def _review_event_payload(event: ReviewAuditEvent) -> dict:
+    return {
+        "id": event.id,
+        "action": event.action,
+        "actor": event.actor,
+        "assignee": event.assignee,
+        "reason": event.reason,
+        "previous_status": event.previous_status,
+        "new_status": event.new_status,
+        "created_at": event.created_at.isoformat() if event.created_at else None,
+    }
 
 
 @app.get("/api/config")
@@ -96,12 +140,121 @@ async def reconcile_files(
         for result in LATEST_RESULTS:
             db.add(Result(run_id=run.id, urn=result["urn"], status=result["status"], reasons=result["reasons"], sources=result["sources"], variance=result["variance"]))
         for finding in LATEST_INVESTIGATIONS:
-            db.add(Investigation(run_id=run.id, cluster_key=finding["cluster_key"], finding=finding))
+            investigation = Investigation(
+                run_id=run.id,
+                cluster_key=finding["cluster_key"],
+                finding=finding,
+            )
+            db.add(investigation)
+            db.flush()
+            db.add(InvestigationReviewState(
+                investigation_id=investigation.id,
+                status="pending_review",
+            ))
+            finding["investigation_id"] = investigation.id
+            finding["run_id"] = run.id
+            finding["workflow"] = {
+                "status": "pending_review",
+                "assigned_to": None,
+            }
         db.commit()
     finally:
         db.close()
 
     return {"summary": summary, "results": LATEST_RESULTS, "investigations": LATEST_INVESTIGATIONS}
+
+
+@app.get("/api/investigations/{investigation_id}/review")
+async def get_investigation_review(investigation_id: int):
+    db = SessionLocal()
+    try:
+        investigation = db.query(Investigation).filter(Investigation.id == investigation_id).first()
+        if investigation is None:
+            raise HTTPException(status_code=404, detail="Investigation not found")
+        state = _ensure_review_state(db, investigation_id)
+        db.commit()
+        events = (
+            db.query(ReviewAuditEvent)
+            .filter(ReviewAuditEvent.investigation_id == investigation_id)
+            .order_by(ReviewAuditEvent.id.asc())
+            .all()
+        )
+        return {
+            "investigation_id": investigation_id,
+            "status": state.status,
+            "assigned_to": state.assigned_to,
+            "updated_at": state.updated_at.isoformat() if state.updated_at else None,
+            "audit_events": [_review_event_payload(event) for event in events],
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/investigations/{investigation_id}/review")
+async def update_investigation_review(investigation_id: int, payload: dict):
+    action = payload.get("action")
+    actor = payload.get("actor")
+    assignee = payload.get("assignee")
+    reason = payload.get("reason", "")
+    if action not in {"approve", "reject", "assign", "resolve"}:
+        raise HTTPException(status_code=422, detail="Action must be approve, reject, assign, or resolve")
+    if not isinstance(actor, str) or not actor.strip() or len(actor.strip()) > 100:
+        raise HTTPException(status_code=422, detail="Reviewer name is required and must be at most 100 characters")
+    if not isinstance(reason, str) or len(reason) > 1000:
+        raise HTTPException(status_code=422, detail="Reason must be at most 1000 characters")
+    if action in {"approve", "reject", "resolve"} and not reason.strip():
+        raise HTTPException(status_code=422, detail="A reason is required for this review action")
+    if action == "assign" and (
+        not isinstance(assignee, str) or not assignee.strip() or len(assignee.strip()) > 100
+    ):
+        raise HTTPException(status_code=422, detail="Assignee is required and must be at most 100 characters")
+
+    db = SessionLocal()
+    try:
+        investigation = db.query(Investigation).filter(Investigation.id == investigation_id).first()
+        if investigation is None:
+            raise HTTPException(status_code=404, detail="Investigation not found")
+        state = _ensure_review_state(db, investigation_id)
+        previous_status = state.status
+        if action == "assign":
+            allowed = {"pending_review", "assigned"}
+            next_status = "assigned"
+        elif action in {"approve", "reject"}:
+            allowed = {"pending_review", "assigned"}
+            next_status = "approved" if action == "approve" else "rejected"
+        else:
+            allowed = {"assigned", "approved", "rejected"}
+            next_status = "resolved"
+        if previous_status not in allowed:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot {action} an investigation with status {previous_status}",
+            )
+
+        if action == "assign":
+            state.assigned_to = assignee.strip()
+        state.status = next_status
+        state.updated_at = datetime.now(timezone.utc)
+        event = ReviewAuditEvent(
+            investigation_id=investigation_id,
+            action=action,
+            actor=actor.strip(),
+            assignee=state.assigned_to,
+            reason=reason.strip(),
+            previous_status=previous_status,
+            new_status=next_status,
+        )
+        db.add(event)
+        db.commit()
+        db.refresh(event)
+        return {
+            "investigation_id": investigation_id,
+            "status": state.status,
+            "assigned_to": state.assigned_to,
+            "audit_event": _review_event_payload(event),
+        }
+    finally:
+        db.close()
 
 
 @app.get("/api/results")
