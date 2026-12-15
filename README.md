@@ -9,12 +9,15 @@ A runnable FastAPI proof of concept covering heterogeneous feed ingestion, schem
 - Minor-unit amount normalization (for example cents to currency)
 - Bounded natural-language rules with guardrails
 - Match/Unmatch classification and named reasons
-- Clustered, evidence-grounded investigation with deterministic fallback
+- Clustered, evidence-grounded investigation with deterministic fallback and human-review flags
+- Model investigations compare measured variances with configured tolerances and separate evidence from hypotheses
 - Optional Groq or OpenAI-compatible LLM enrichment
 - SQLite default; PostgreSQL supported through SQLAlchemy
 - Docker Compose PostgreSQL deployment
 
 ## Quick start
+
+Requires Python 3.11 or newer.
 
 ```bash
 python3 -m venv .venv
@@ -31,15 +34,17 @@ Open `http://localhost:8000`. Upload the four files in `data/`:
 - GL: `gl.csv`
 - Clearing: `clearing.csv`
 
-Optional Groq configuration:
+The sample feeds include two transactions missing from the GL feed so the UI demonstrates multi-transaction exception clustering.
+
+Optional Groq configuration: edit `.env` and set `GROQ_API_KEY` to your key. The app loads this file at startup; keep it private and restart the app after changing it.
 
 ```bash
 export GROQ_API_KEY=your-groq-key
 export GROQ_BASE_URL=https://api.groq.com/openai/v1
-export GROQ_MODEL=llama-3.3-70b-versatile
+export GROQ_MODEL=openai/gpt-oss-20b
 ```
 
-Groq's API is OpenAI-compatible. Get a key from Groq Console and use a currently available Groq chat model. The POC also accepts legacy `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` variables. Without an API key, it uses deterministic grounded analysis.
+Groq's API is OpenAI-compatible. Get a key from Groq Console and use a currently available Groq chat model. The POC also accepts legacy `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` variables. Without an API key or a valid structured model response, it uses deterministic grounded analysis. Each model investigation includes evidence, recommended actions, confidence, and a human-review flag; the deterministic baseline remains available for comparison.
 
 ## API examples
 

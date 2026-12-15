@@ -4,3 +4,5 @@ settled_amount,settlement_date,narrative,status
 45.75,2026-12-16 09:00:00,MT940 ref 100000000003,settled
 999.99,2026-12-15 10:30:00,Payment URN:100000000004 settled,settled
 220.00,2026-12-15 11:20:00,URN 100000000005 declined reversal,settled
+150.00,2026-12-15 12:05:00,MT940 URN 100000000007 credited,settled
+175.00,2026-12-15 12:15:00,MT940 URN 100000000008 credited,settled

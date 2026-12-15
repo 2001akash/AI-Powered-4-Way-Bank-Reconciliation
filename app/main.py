@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -82,7 +80,7 @@ async def reconcile_files(
 
     LATEST_RESULTS = reconcile(feeds, ACTIVE_CONFIG)
     clusters = cluster_results(LATEST_RESULTS)
-    LATEST_INVESTIGATIONS = await investigate(clusters)
+    LATEST_INVESTIGATIONS = await investigate(clusters, ACTIVE_CONFIG)
 
     db = SessionLocal()
     try:

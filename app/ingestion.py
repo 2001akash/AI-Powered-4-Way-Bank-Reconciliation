@@ -50,18 +50,23 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
     else:
         df["urn"] = ""
 
+    minor_units = False
     if "amount" in df.columns:
         df["amount"] = pd.to_numeric(df["amount"], errors="coerce")
         sample = df["amount"].dropna().abs()
-        if len(sample) and sample.median() >= 1000:
+        minor_units = bool(len(sample) and sample.median() >= 1000)
+        if minor_units:
             df["amount"] = df["amount"] / 100
     else:
         df["amount"] = 0.0
 
     if "fee" in df.columns:
         df["fee"] = pd.to_numeric(df["fee"], errors="coerce")
+        if minor_units:
+            df["fee"] = df["fee"] / 100
+        df["fee"] = df["fee"].where(df["fee"].notna(), None).astype(object)
     else:
-        df["fee"] = 0.0
+        df["fee"] = None
 
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)

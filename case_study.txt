@@ -38,7 +38,7 @@ Provide a concise Architecture Design Document explaining how you would design t
 scale (1Cr+ daily transactions):
 5. End-to-End System Architecture
 6. Matching Engine
-7. Scalable Agentic Investigation
+7. Scalable Agentic Investigation
 8. Guardrails, Security & Human-in-the-Loop (HITL)
 9. LLMOps, Resilience & Evaluation
 
@@ -81,4 +81,3 @@ Deliverables
 11. Source Code
 12. Demonstration of working POC to interview pannel
 13. README.md with setup instructions, how to run the POC & tests, and key design trade-offs.
-

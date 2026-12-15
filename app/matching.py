@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from datetime import timedelta
 
 import pandas as pd
 
@@ -87,7 +86,11 @@ def reconcile(feeds: dict[str, pd.DataFrame], config: dict) -> list[dict]:
             if max_amount_diff > config["amount_tolerance"]:
                 reasons.append("Amount variance exceeds tolerance")
 
-        fees = [float(r.get("fee", 0) or 0) for r in sources.values() if r is not None]
+        fees = [
+            float(r["fee"])
+            for r in sources.values()
+            if r is not None and r.get("fee") is not None and pd.notna(r["fee"])
+        ]
         if fees:
             base_fee = max(fees)
             fee_diff_pct = 0 if base_fee == 0 else abs(base_fee - min(fees)) / abs(base_fee) * 100
