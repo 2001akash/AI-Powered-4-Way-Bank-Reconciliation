@@ -127,3 +127,5 @@ The reconciliation response includes the full result set, evidence bundle, inves
 - `data/`: repeatable CSV sample feeds.
 - `templates/` and `static/`: lightweight panel-facing UI.
 - `tests/test_poc.py`: normalization, matching, clustering, grounding, retry/cache behavior, and workflow coverage.
+
+## Demonstration Video: https://www.loom.com/share/fb568a0eefb74fdc8c97f6573cb6c472
