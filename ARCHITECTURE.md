@@ -26,6 +26,26 @@ flowchart LR
 - Run a rule-driven matching stage and persist all evidence as a full audit trail.
 - Expose APIs and a read model for the UI and downstream BI.
 
+## Processing and data model
+
+A production run should contain an immutable feed manifest and one append-only canonical event per source row, keyed by a stable feed/run ID and business URN. Reconciliation writes three layers:
+
+1. `runs`: configuration snapshot, feed IDs/checksums, execution status, and summary counters.
+2. `match_results`: URN-level status, named reasons, normalized variances, and source evidence references.
+3. `investigations`: cluster key, evidence snapshot/hash, model/prompt lineage, confidence basis, workflow state, and append-only audit events.
+
+Partition match and evidence tables by settlement date plus URN hash. Store raw feeds in object storage, not relational tables. Replay a run by feed manifest and configuration version rather than re-reading mutable source files.
+
+## Scale and availability target
+
+At 1 crore+ transactions/day, ingestion and matching should run on partitioned workers behind a durable queue. A baseline target is a 60-minute settlement batch, 99.9% API availability, idempotent retries, and replayable jobs; exact targets should be confirmed with operations SLOs.
+
+- Landing/validation: signed upload or SFTP/S3 event, checksum, anti-malware scan, schema quarantine.
+- Canonicalization: streamed or Spark/Snowpipe-style jobs with partitioned Parquet staging.
+- Matching: broadcast small dimensions; partition/join by normalized URN and settlement date; persist deterministic evidence.
+- Serving: read replicas or a materialized reconciliation read model for dashboard queries.
+- Agent stage: worker pool with bounded concurrency, distributed cache, provider quotas, and circuit breakers.
+
 ## Matching engine
 
 Production matching should be staged: exact URN/amount match, normalized URN/amount match, fee-aware match, time-window match, and exception classification. Use batched SQL and streaming frameworks at scale; PostgreSQL partitioning and indexes support a POC/medium scale, while Spark/Flink or dedicated workers support 1Cr+ daily transactions. Rules are data, not code.

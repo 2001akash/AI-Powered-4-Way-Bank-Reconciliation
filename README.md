@@ -90,3 +90,40 @@ pytest -q
 ## Architecture and trade-offs
 
 See `ARCHITECTURE.md`. The POC is intentionally dependency-light and processes uploaded feeds in memory. Production deployments should replace this with object storage, partitioned jobs, a distributed queue, PostgreSQL partitions, and streaming ingestion.
+
+## Interview demonstration flow
+
+Use this sequence for a repeatable panel demo:
+
+1. Start the POC and open `http://localhost:8000`.
+2. Apply the prefilled natural-language rule or change it to a known bounded value, such as `Allow a 2-day timing difference and up to 2% fee variance`.
+3. Upload `data/gateway.csv`, `data/core.csv`, `data/gl.csv`, and `data/clearing.csv`.
+4. Point out the reconciliation summary, the match/unmatch reasons, and source evidence.
+5. Inspect the missing-GL cluster. The sample data contains three missing-GL transactions (`100000000004`, `100000000007`, and `100000000008`) and demonstrates clustered treatment instead of one investigation per row.
+6. Show that the evidence assessment is explicitly separated from root-cause confidence and that every model claim is constrained to source evidence IDs.
+7. Demonstrate assign/approve/reject/resolve using the demo role selectors and an audit reason. Explain that identities are demo-only and are not authentication.
+8. Open `/api/model/metrics` to show provider request, retry, cache, concurrency, token, and fallback telemetry.
+
+For an API-only smoke run:
+
+```bash
+curl -X POST http://localhost:8000/api/config/natural-language \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Allow a 1-day timing difference and up to 1.5% fee variance"}'
+
+curl -X POST http://localhost:8000/api/reconcile \
+  -F gateway=@data/gateway.csv \
+  -F core=@data/core.csv \
+  -F gl=@data/gl.csv \
+  -F clearing=@data/clearing.csv
+```
+
+The reconciliation response includes the full result set, evidence bundle, investigation clusters, and persisted investigation IDs for review actions.
+
+## Deliverable coverage
+
+- `ARCHITECTURE.md`: production architecture, matching stages, investigation scaling, guardrails, LLMOps, and trade-offs.
+- `app/`: FastAPI application, ingestion/schema discovery, reconciliation engine, grounded agent, and persistence models.
+- `data/`: repeatable CSV sample feeds.
+- `templates/` and `static/`: lightweight panel-facing UI.
+- `tests/test_poc.py`: normalization, matching, clustering, grounding, retry/cache behavior, and workflow coverage.
